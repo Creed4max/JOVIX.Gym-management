@@ -1,0 +1,6 @@
+{
+  "name": "IRONCORE — Gym Management System",
+  "description": "Full-stack gym management platform with member directory, automated membership plans, live check-in attendance, payment invoicing, analytics charts, and CSV reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
