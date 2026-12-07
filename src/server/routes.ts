@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { listActivityLogs, recordActivityLog } from '../db/activityQueries.ts';
 import {
@@ -36,7 +36,7 @@ import {
   verifyPasscodeEnv,
   verifyPassword,
 } from '../lib/crypto.ts';
-import { AuthRequest, requireAuth, requireRole } from '../middleware/auth.ts';
+import { type AuthRequest, requireAuth, requireRole } from '../middleware/auth.ts';
 import { extendedRouter } from './extendedRoutes.ts';
 
 export const apiRouter = Router();

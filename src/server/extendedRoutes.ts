@@ -1,4 +1,4 @@
-import { Router, Response } from 'express';
+import { Router, type Response } from 'express';
 import { z } from 'zod';
 import { recordActivityLog } from '../db/activityQueries.ts';
 import {
@@ -34,8 +34,8 @@ import {
 } from '../db/extendedQueries.ts';
 import { getMemberDetail } from '../db/queries.ts';
 import { hashPassword } from '../lib/crypto.ts';
-import { generateAiWorkoutPlan } from '../lib/gemini.ts';
-import { AuthRequest, requireRole } from '../middleware/auth.ts';
+import { chatWithFitnessCoach, generateAiWorkoutPlan } from '../lib/gemini.ts';
+import { type AuthRequest, requireRole } from '../middleware/auth.ts';
 
 export const extendedRouter = Router();
 
@@ -687,6 +687,62 @@ extendedRouter.post('/ai/workout-assistant', async (req: AuthRequest, res) => {
   } catch (error: unknown) {
     res.status(502).json({
       error: error instanceof Error ? error.message : 'AI Fitness Assistant request failed.',
+    });
+  }
+});
+
+extendedRouter.post('/ai/chat', async (req: AuthRequest, res) => {
+  try {
+    const schema = z.object({
+      memberId: z.coerce.number().int().positive().optional().nullable(),
+      messages: z
+        .array(
+          z.object({
+            role: z.enum(['user', 'model']),
+            text: z.string().trim().min(1).max(2000),
+          })
+        )
+        .min(1)
+        .max(30),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      sendValidationError(res, parsed.error);
+      return;
+    }
+
+    const effectiveMemberId =
+      req.user?.role === 'member' && req.user.linkedMemberId
+        ? req.user.linkedMemberId
+        : parsed.data.memberId ?? null;
+
+    let memberContext = null;
+    if (effectiveMemberId) {
+      const [detail, progressLogs] = await Promise.all([
+        getMemberDetail(effectiveMemberId),
+        listFitnessProgress(effectiveMemberId),
+      ]);
+      if (detail) {
+        const latest = progressLogs[0];
+        memberContext = {
+          fullName: detail.fullName,
+          age: detail.age,
+          gender: detail.gender,
+          latestWeightKg: latest?.weightKg,
+          latestBmi: latest?.bmi,
+          latestBodyFatPct: latest?.bodyFatPct ?? null,
+        };
+      }
+    }
+
+    const reply = await chatWithFitnessCoach({
+      messages: parsed.data.messages,
+      memberContext,
+    });
+    res.json({ reply });
+  } catch (error: unknown) {
+    res.status(502).json({
+      error: error instanceof Error ? error.message : 'AI chat request failed.',
     });
   }
 });

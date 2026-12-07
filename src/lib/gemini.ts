@@ -198,3 +198,107 @@ export async function generateAiWorkoutPlan(
   }
   throw new Error('Unable to generate the workout program right now. Please try again.');
 }
+
+export interface FitnessChatTurn {
+  role: 'user' | 'model';
+  text: string;
+}
+
+export interface FitnessChatInput {
+  messages: FitnessChatTurn[];
+  memberContext?: {
+    fullName: string;
+    age: number;
+    gender: string;
+    latestWeightKg?: number;
+    latestBmi?: number;
+    latestBodyFatPct?: number | null;
+  } | null;
+}
+
+export async function chatWithFitnessCoach(input: FitnessChatInput): Promise<string> {
+  const ai = getGeminiClient();
+  const turns = input.messages.filter((m) => m.text.trim().length > 0);
+  if (turns.length === 0) {
+    throw new Error('Please enter a message for the AI coach.');
+  }
+
+  const latest = turns[turns.length - 1];
+  if (latest.role !== 'user') {
+    throw new Error('The latest message must be from the user.');
+  }
+
+  const history = turns.slice(0, -1).map((t) => ({
+    role: t.role,
+    parts: [{ text: t.text }],
+  }));
+
+  const profileNote = input.memberContext
+    ? `Active athlete profile: ${input.memberContext.fullName}, age ${input.memberContext.age}, ${input.memberContext.gender}${
+        input.memberContext.latestWeightKg ? `, weight ${input.memberContext.latestWeightKg} kg` : ''
+      }${input.memberContext.latestBmi ? `, BMI ${input.memberContext.latestBmi}` : ''}${
+        input.memberContext.latestBodyFatPct ? `, body fat ${input.memberContext.latestBodyFatPct}%` : ''
+      }. Tailor advice to this profile when relevant.`
+    : 'No specific member profile is linked; provide general gym coaching advice.';
+
+  const systemInstruction = [
+    'You are the IRONCORE Athletics AI Fitness Coach — an NSCA-certified strength, hypertrophy, fat-loss, mobility, and nutrition advisor.',
+    profileNote,
+    'Give clear, practical, injury-safe answers using concise bullet points or short paragraphs. Use metric units (kg, cm, kcal) and practical Indian or everyday meal examples when nutrition is asked. Never give medical diagnoses; advise consulting a doctor for acute injuries.',
+  ].join(' ');
+
+  const candidates: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+  ];
+
+  let lastError: unknown = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    try {
+      const chat = ai.chats.create({
+        model: candidate.model,
+        history,
+        config: {
+          systemInstruction,
+          thinkingConfig: {
+            thinkingLevel: candidate.thinkingLevel,
+          },
+        },
+      });
+      const response = await chat.sendMessage({ message: latest.text });
+      const text = (response.text ?? '').trim();
+      if (!text) {
+        throw new Error('The AI coach returned an empty reply. Please try again.');
+      }
+      return text;
+    } catch (error: unknown) {
+      lastError = error;
+      const msg = error instanceof Error ? error.message : String(error);
+      const isTransient =
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('500') ||
+        msg.includes('DEADLINE_EXCEEDED');
+      if (isTransient && i < candidates.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        continue;
+      }
+      break;
+    }
+  }
+
+  console.error('Gemini fitness chat error:', lastError);
+  const msg = lastError instanceof Error ? lastError.message : 'AI chat failed.';
+  if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+    throw new Error('Gemini API key error. Please verify your GEMINI_API_KEY in Settings > Secrets.');
+  }
+  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+    throw new Error('AI request quota reached. Please wait a moment or check Settings > Secrets.');
+  }
+  if (msg.includes('503') || msg.includes('UNAVAILABLE')) {
+    throw new Error('The AI coach is briefly busy. Please send your message again in a few seconds.');
+  }
+  throw new Error('Unable to reach the AI Fitness Coach right now. Please try again.');
+}

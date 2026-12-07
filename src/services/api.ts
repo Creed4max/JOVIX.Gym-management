@@ -512,6 +512,19 @@ export const api = {
       signal,
     }),
 
+  chatWithAiCoach: (
+    payload: {
+      memberId?: number | null;
+      messages: Array<{ role: 'user' | 'model'; text: string }>;
+    },
+    signal?: AbortSignal
+  ) =>
+    request<{ reply: string }>('/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
   // Feedback & Ratings
   getFeedback: (params?: { trainerId?: number; category?: string }) => {
     const qs = new URLSearchParams();

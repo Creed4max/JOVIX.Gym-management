@@ -7,6 +7,7 @@ import {
   LogIn,
   LogOut,
   QrCode,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -39,11 +40,15 @@ export function AttendancePage({ onDataMutated }: AttendancePageProps) {
   const [qrInput, setQrInput] = useState('');
   const [qrScanning, setQrScanning] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraStarting, setCameraStarting] = useState(false);
+  const [cameraFacingMode, setCameraFacingMode] = useState<'environment' | 'user'>('environment');
+  const [cameraError, setCameraError] = useState<string | null>(null);
   const [lastScanResult, setLastScanResult] = useState<QrScanResult | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const lastFrameScanRef = useRef<number>(0);
   const scanCooldownRef = useRef<number>(0);
 
   const [dateFilter, setDateFilter] = useState<string>('');
@@ -84,11 +89,16 @@ export function AttendancePage({ onDataMutated }: AttendancePageProps) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.srcObject = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
     setCameraActive(false);
+    setCameraStarting(false);
   }, []);
 
   useEffect(() => {
@@ -121,53 +131,168 @@ export function AttendancePage({ onDataMutated }: AttendancePageProps) {
     [fetchAttendance, onDataMutated]
   );
 
-  const startCameraScanner = async () => {
-    setError(null);
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setError('Camera access is not available in this browser. Upload a QR pass image or enter a member QR code below.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
+  // Bind the acquired MediaStream once React has mounted <video> and run the throttled jsQR loop.
+  useEffect(() => {
+    if (!cameraActive || !streamRef.current) return;
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!video) return;
 
-      requestAnimationFrame(() => {
-        if (!videoRef.current) return;
-        videoRef.current.srcObject = stream;
-        videoRef.current.play().catch(() => {});
+    let cancelled = false;
+    video.srcObject = stream;
+    video.setAttribute('playsinline', 'true');
+    video.muted = true;
 
-        const tick = () => {
-          const video = videoRef.current;
-          const canvas = canvasRef.current;
-          if (!video || !canvas || !streamRef.current) return;
+    const startDecodeLoop = () => {
+      const tick = (now: number) => {
+        if (cancelled || !streamRef.current) return;
+        const vid = videoRef.current;
+        const canvas = canvasRef.current;
 
-          if (video.readyState === video.HAVE_ENOUGH_DATA) {
-            canvas.width = video.videoWidth;
-            canvas.height = video.videoHeight;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-              const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-              const decoded = jsQR(imgData.data, imgData.width, imgData.height);
-              if (decoded?.data && Date.now() - scanCooldownRef.current > 3000) {
-                scanCooldownRef.current = Date.now();
-                stopCamera();
-                void handleQrPayloadSubmit(decoded.data);
-                return;
-              }
+        if (
+          vid &&
+          canvas &&
+          vid.readyState >= vid.HAVE_CURRENT_DATA &&
+          vid.videoWidth > 0 &&
+          vid.videoHeight > 0 &&
+          now - lastFrameScanRef.current >= 120
+        ) {
+          lastFrameScanRef.current = now;
+          const maxDim = 720;
+          const scale = Math.min(1, maxDim / Math.max(vid.videoWidth, vid.videoHeight));
+          const targetW = Math.max(1, Math.round(vid.videoWidth * scale));
+          const targetH = Math.max(1, Math.round(vid.videoHeight * scale));
+
+          if (canvas.width !== targetW || canvas.height !== targetH) {
+            canvas.width = targetW;
+            canvas.height = targetH;
+          }
+
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            ctx.drawImage(vid, 0, 0, targetW, targetH);
+            const imgData = ctx.getImageData(0, 0, targetW, targetH);
+            const decoded = jsQR(imgData.data, imgData.width, imgData.height, {
+              inversionAttempts: 'attemptBoth',
+            });
+            if (decoded?.data && Date.now() - scanCooldownRef.current > 2500) {
+              scanCooldownRef.current = Date.now();
+              stopCamera();
+              void handleQrPayloadSubmit(decoded.data);
+              return;
             }
           }
-          rafRef.current = requestAnimationFrame(tick);
-        };
+        }
         rafRef.current = requestAnimationFrame(tick);
-      });
-    } catch {
-      setError('Camera permission denied or unavailable. You can upload a member QR pass PNG or enter their code directly.');
+      };
+
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    const handleLoadedMetadata = () => {
+      if (cancelled) return;
+      video
+        .play()
+        .then(() => {
+          if (!cancelled) startDecodeLoop();
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setCameraError('Could not start live video playback. Tap Live Camera again or use Upload QR.');
+          }
+        });
+    };
+
+    if (video.readyState >= video.HAVE_METADATA) {
+      handleLoadedMetadata();
+    } else {
+      video.addEventListener('loadedmetadata', handleLoadedMetadata, { once: true });
+    }
+
+    return () => {
+      cancelled = true;
+      video.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [cameraActive, handleQrPayloadSubmit, stopCamera]);
+
+  const startCameraScanner = async (facing: 'environment' | 'user' = cameraFacingMode) => {
+    setError(null);
+    setCameraError(null);
+
+    if (!window.isSecureContext) {
+      setCameraError('Live camera requires a secure HTTPS connection.');
+      return;
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCameraError(
+        'Camera access is not supported in this browser. Upload a QR pass image or enter a member QR code below.'
+      );
+      return;
+    }
+
+    // Release any existing tracks before opening a new stream
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+
+    setCameraStarting(true);
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+      } catch (constraintErr: unknown) {
+        const name = constraintErr instanceof DOMException ? constraintErr.name : '';
+        if (name === 'OverconstrainedError' || name === 'NotFoundError') {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        } else {
+          throw constraintErr;
+        }
+      }
+
+      streamRef.current = stream;
+      setCameraFacingMode(facing);
+      setCameraActive(false);
+      // Trigger fresh mount/effect even when switching cameras while active
+      setTimeout(() => {
+        if (streamRef.current === stream) {
+          setCameraActive(true);
+          setCameraStarting(false);
+        }
+      }, 0);
+    } catch (err: unknown) {
+      const domName = err instanceof DOMException ? err.name : '';
+      let message =
+        'Camera permission denied or unavailable. You can upload a member QR pass PNG or enter their code directly.';
+      if (domName === 'NotAllowedError' || domName === 'PermissionDeniedError') {
+        message =
+          'Camera permission was blocked. Allow camera access in your browser address bar and try again, or use Upload QR.';
+      } else if (domName === 'NotFoundError' || domName === 'DevicesNotFoundError') {
+        message = 'No camera device was detected on this machine. Use Upload QR or enter the member code below.';
+      } else if (domName === 'NotReadableError' || domName === 'TrackStartError') {
+        message =
+          'Your camera is currently in use by another application or browser tab. Close it there and retry.';
+      }
+      setCameraError(message);
       stopCamera();
     }
+  };
+
+  const handleSwitchCamera = () => {
+    const nextFacing = cameraFacingMode === 'environment' ? 'user' : 'environment';
+    void startCameraScanner(nextFacing);
   };
 
   const handleQrImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -336,24 +461,37 @@ export function AttendancePage({ onDataMutated }: AttendancePageProps) {
                 Auto-toggles check-in or check-out when a member pass is scanned.
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {cameraActive ? (
-                <button
-                  type="button"
-                  onClick={stopCamera}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-xs font-medium text-rose-300"
-                >
-                  <CameraOff className="h-3.5 w-3.5" />
-                  <span>Stop</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleSwitchCamera}
+                    disabled={cameraStarting}
+                    title="Switch front/back camera"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#18191E] hover:bg-[#222530] border border-[#2A2D37] text-xs font-medium text-zinc-200 whitespace-nowrap"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-[#B8FF2C]" />
+                    <span>Flip</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={stopCamera}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-950/50 border border-rose-500/40 text-xs font-medium text-rose-300"
+                  >
+                    <CameraOff className="h-3.5 w-3.5" />
+                    <span>Stop</span>
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
-                  onClick={startCameraScanner}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18191E] hover:bg-[#222530] border border-[#2A2D37] text-xs font-medium text-zinc-200 whitespace-nowrap"
+                  disabled={cameraStarting}
+                  onClick={() => void startCameraScanner()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18191E] hover:bg-[#222530] border border-[#2A2D37] text-xs font-medium text-zinc-200 disabled:opacity-60 whitespace-nowrap"
                 >
                   <Camera className="h-3.5 w-3.5 text-[#B8FF2C]" />
-                  <span>Live Camera</span>
+                  <span>{cameraStarting ? 'Starting...' : 'Live Camera'}</span>
                 </button>
               )}
               <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18191E] hover:bg-[#222530] border border-[#2A2D37] text-xs font-medium text-zinc-200 cursor-pointer whitespace-nowrap">
@@ -369,12 +507,38 @@ export function AttendancePage({ onDataMutated }: AttendancePageProps) {
             </div>
           </div>
 
+          {cameraError && (
+            <div className="px-3.5 py-2.5 rounded-lg bg-rose-950/30 border border-rose-500/30 text-xs text-rose-300 flex items-center justify-between gap-3">
+              <span>{cameraError}</span>
+              <button
+                type="button"
+                onClick={() => setCameraError(null)}
+                className="text-rose-300/70 hover:text-white shrink-0"
+                aria-label="Dismiss camera error"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {cameraActive && (
             <div className="relative rounded-lg overflow-hidden border border-[#B8FF2C]/40 bg-black">
-              <video ref={videoRef} playsInline muted className="w-full h-52 object-cover" />
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className="w-full h-60 object-cover bg-black"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 flex items-center justify-center"
+              >
+                <div className="w-40 h-40 rounded-lg border-2 border-[#B8FF2C]/80 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
+              </div>
               <canvas ref={canvasRef} className="hidden" />
-              <p className="text-xs text-center py-2 text-zinc-300 bg-black/70">
-                Point camera at a member&apos;s IRONCORE QR pass...
+              <p className="relative z-10 text-xs text-center py-2 text-zinc-200 bg-black/80">
+                Center a member&apos;s IRONCORE QR pass inside the frame...
               </p>
             </div>
           )}
